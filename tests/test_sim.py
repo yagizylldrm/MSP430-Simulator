@@ -1,4 +1,6 @@
+import json
 import unittest
+from pathlib import Path
 
 from msp430sim.asm import assemble
 from msp430sim.cpu import MSP430
@@ -411,6 +413,8 @@ class UartTx(unittest.TestCase):
 
 
 class Gui(unittest.TestCase):
+    _dead = []
+
     def setUp(self):
         try:
             from msp430sim.gui import App
@@ -421,6 +425,7 @@ class Gui(unittest.TestCase):
 
     def tearDown(self):
         self.app.destroy()
+        Gui._dead.append(self.app)                  # Tk 8.5: yok edilmis yorumlayicinin Variable'lari GC'de segfault yapar
 
     def test_editing_invalidates_assembled_result(self):
         a = self.app
@@ -429,6 +434,122 @@ class Gui(unittest.TestCase):
         a.editor.insert('end', '\n nop')
         a.update()
         self.assertIsNone(a.result)
+
+    def test_board_shows_every_gpio_pin_with_live_level(self):
+        a = self.app
+        self.assertIn(str(a.board_tab), a.bottom.tabs())            # alt panelde, ayri pencere degil
+        a.bottom.select(a.board_tab)
+        for port in (1, 2):
+            for bit in range(8):
+                self.assertEqual(len(a.board.find_withtag(f'pin_P{port}_{bit}')), 1, (port, bit))
+        a.cpu.p1.rg[1] = a.cpu.p1.rg[2] = 0x01        # P1.0 cikis, yuksek
+        a.cpu.p2.rg[6] = 0                            # P2SEL: reset'te 0xC0 (XIN/XOUT), gercek kartta da temizlenmeli
+        a.cpu.p2.rg[1] = a.cpu.p2.rg[2] = 0x80        # P2.7 cikis, yuksek
+        a.refresh()
+        fill = lambda t: a.board.itemcget(t, 'fill')
+        self.assertEqual(fill('pin_P1_0'), fill('pin_P2_7'))       # ikisi yuksek
+        self.assertNotEqual(fill('pin_P1_0'), fill('pin_P1_6'))    # P1.6 dusuk
+        a.cpu.p1.rg[1] = 0
+        a.refresh()
+        self.assertEqual(fill('pin_P1_0'), fill('pin_P1_6'))
+
+    def test_board_rotates_in_3d(self):
+        a = self.app
+        before = a.board.coords('pin_P1_0')
+        a.board_yaw += 0.5
+        a.draw_board()
+        self.assertNotEqual(before, a.board.coords('pin_P1_0'))
+
+    def test_board_fits_canvas_at_any_rotation(self):
+        from msp430sim.board3d import draw
+        a = self.app
+        for yaw in (0, 1, 2, 3, 4, 5):
+            for tilt in (0.1, 0.8, 1.45):
+                draw(a.board, 700, 500, yaw, tilt, a.cpu.p1, a.cpu.p2)
+                x0, y0, x1, y1 = a.board.bbox('all')
+                self.assertTrue(x0 >= 0 and y0 >= 0 and x1 <= 700 and y1 <= 500, (yaw, tilt, a.board.bbox('all')))
+
+    def test_board_leds_follow_p1_0_and_p1_6(self):
+        a = self.app
+        a.bottom.select(a.board_tab)
+        fill = lambda bit: a.board.itemcget(a.board.find_withtag(f'led_P1_{bit}')[0], 'fill')
+        off = fill(0), fill(6)
+        a.cpu.p1.rg[1] = a.cpu.p1.rg[2] = 0x41
+        a.refresh()
+        self.assertNotEqual(off[0], fill(0))
+        self.assertNotEqual(off[1], fill(6))
+
+    def test_board_redraw_reuses_canvas_items(self):
+        a = self.app
+        a.bottom.select(a.board_tab)
+        a.draw_board()
+        items = sorted(a.board.find_all())
+        a.board_yaw += 0.7
+        a.draw_board()
+        a.cpu.p1.rg[1] = a.cpu.p1.rg[2] = 0x41
+        a.refresh()
+        self.assertEqual(items, sorted(a.board.find_all()))         # dondurme/durum: oge yaratma-silme yok
+
+    def test_board_drag_events_coalesce_into_one_frame(self):
+        a = self.app
+        a.bottom.select(a.board_tab)
+        a.update()
+        calls = []
+        a.board3d.render = lambda *args, **kw: calls.append(1)
+        a._board_down(type('E', (), {'x': 10, 'y': 10})())
+        for i in range(20):
+            a._board_move(type('E', (), {'x': 12 + i, 'y': 10})())
+        a.update()
+        self.assertEqual(len(calls), 1)
+
+    def test_board_buttons_drive_s1_p1_3_and_s2_reset(self):
+        a = self.app
+        self.assertTrue(a.board.find_withtag('s1') and a.board.find_withtag('s2'))
+        a._board_press('s1')
+        self.assertEqual(a.cpu.p1.pins() & 8, 0)
+        a._board_release()
+        self.assertEqual(a.cpu.p1.pins() & 8, 8)
+        a.cpu.cycles = 99
+        a._board_press('s2')
+        self.assertEqual(a.cpu.cycles, 0)
+        a._board_release()
+
+
+class RealBoard(unittest.TestCase):
+    """Gercek MSP430G2553 (LaunchPad, CCS/DSS) uzerinde kaydedilen sonuclar: tools/hwcheck/hwcheck.py --save."""
+    GOLDEN = Path(__file__).parent / 'hw_golden.json'
+
+    def test_simulator_matches_recorded_board_results(self):
+        from tools.hwcheck import cases
+        golden = json.loads(self.GOLDEN.read_text())
+        for name, src, labels in cases.all_programs():
+            with self.subTest(program=name):
+                g = golden[name]
+                self.assertEqual(labels, g['labels'], 'test programi degisti: kartta yeniden kaydedin')
+                res = assemble(src)
+                self.assertFalse(res.errors)
+                cpu = MSP430()
+                cpu.load(res.image)
+                self.assertEqual(cpu.run(2_000_000), 'halt')
+                got = [cpu.mem.rw(0x200 + 2 * i) for i in range(len(labels))]
+                bad = [f'{labels[i]}: sim={got[i]:04X} kart={g["words"][i]:04X}'
+                       for i in range(len(labels)) if got[i] != g['words'][i]]
+                self.assertEqual(bad, [])
+
+    def test_p2_6_p2_7_are_crystal_pins_until_p2sel_cleared(self):
+        cpu, _ = run('    bis.b #BIT7, &P2DIR\n    bis.b #BIT7, &P2OUT\n    mov.b &P2IN, r4\n'
+                     '    bic.b #BIT6|BIT7, &P2SEL\n    mov.b &P2IN, r5\n')
+        self.assertEqual(cpu.r[4] & 0x80, 0)          # XOUT: P2OUT pini surmez
+        self.assertEqual(cpu.r[5] & 0x80, 0x80)
+
+    def test_ccs_source_with_end_directive(self):
+        res = assemble('        .cdecls C,LIST,"msp430.h"\n        .text\nRESET   mov.w #WDTPW|WDTHOLD,&WDTCTL\n'
+                       '        jmp $\n        .sect ".reset"\n        .short RESET\n        .end\n  bu satir okunmaz')
+        self.assertEqual(res.errors, [])
+
+    def test_ti_header_symbols_available(self):
+        res = assemble('  .org 0xC000\n  mov.b #UCBRS_1|UCSSEL_3, r4\n  bic.b #NMIIFG|OFIFG, &IFG1\n  bis #CCIS_1|CM_3|SCS, r5\n')
+        self.assertEqual(res.errors, [])
 
 
 class CommandLine(unittest.TestCase):

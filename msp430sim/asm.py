@@ -21,7 +21,7 @@ EMU = dict(
     setn=('bis', ['#4', 'sr']), eint=('bis', ['#8', 'sr']), dint=('bic', ['#8', 'sr']))
 DIRECTIVES = {'.org', '.word', '.byte', '.ascii', '.asciz', '.string', '.space', '.skip', '.align',
               '.equ', '.set', '.text', '.data', '.bss', '.global', '.globl', '.sect', '.short', '.cdecls',
-              '.def', '.retain', '.retainrefs'}
+              '.def', '.retain', '.retainrefs', '.end', '.ref'}
 CG = {0: (3, 0), 1: (3, 1), 2: (3, 2), 4: (2, 2), 8: (2, 3), -1: (3, 3)}
 TOKEN = re.compile(r"\s*(0[xX][0-9a-fA-F]+|\d[0-9a-fA-F]*[hH]\b|0[bB][01]+|[01]+[bB]\b|\d+|%[01]+|'(?:\\.|[^'])'|[A-Za-z_.][\w.$]*|\$|<<|>>|[-+*/&|^~()%])")
 REGNAME = {'pc': 0, 'sp': 1, 'sr': 2, 'cg': 3}
@@ -296,6 +296,10 @@ class Asm:
             parts = line.split(None, 1)
             op = parts[0].lower()
             args = _split(parts[1]) if len(parts) > 1 else []
+            if op == '.end':                                 # TI: dosyanin geri kalani okunmaz
+                if labels:
+                    stmts.append(dict(no=no, text=raw, labels=labels, op=None))
+                break
             stmts.append(dict(no=no, text=raw, labels=labels, op=op, args=args, nocg=[False, False]))
         # "NAME .equ expr" -> ".equ NAME, expr"
         for st in stmts:
@@ -363,7 +367,7 @@ class Asm:
                     secs[sec], sec = pc, (args[0].strip('"') if op == '.sect' and args else '.text')
                     pc = secs.get(sec, self.SECTION_BASE(sec, pc))
                     continue
-                if op in ('.data', '.bss', '.global', '.globl', '.cdecls', '.def', '.retain', '.retainrefs'):
+                if op in ('.data', '.bss', '.global', '.globl', '.cdecls', '.def', '.ref', '.retain', '.retainrefs'):
                     continue
                 if op == '.org':
                     pc = self.ev(args[0], pc) & 0xFFFF

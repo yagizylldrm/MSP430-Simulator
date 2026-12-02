@@ -7,6 +7,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from .asm import assemble
 from . import ref
+from .board3d import Board3D
 from .cpu import CPUOFF, GIE, MSP430, SYMBOLS
 
 EXAMPLES = Path(__file__).parent / 'examples'
@@ -40,6 +41,8 @@ class App(tk.Tk):
         self.dirty = False
         self._loading = False
         self.carry = 0.0
+        self.board_yaw, self.board_tilt = -1.5708, 0.85     # kart yatay: alt panelin en-boy oranina uyar
+        self.board_pressed = set()
         self.last = time.perf_counter()
         self._menu()
         self._layout()
@@ -49,6 +52,7 @@ class App(tk.Tk):
         self.bind('<F7>', lambda e: self.do_step())
         self.bind('<F8>', lambda e: self.do_reset())
         self.bind('<F1>', lambda e: self.show_help())
+        self.bind('<F4>', lambda e: self.show_board())
         self.bind('<Control-s>', lambda e: self.file_save())
         self.bind('<Control-S>', lambda e: self.file_save(True))
         self.protocol('WM_DELETE_WINDOW', lambda: self.destroy() if self._confirm_discard() else None)
@@ -83,6 +87,9 @@ class App(tk.Tk):
                               ('Reset', self.do_reset, 'F8')):
             r.add_command(label=lbl, command=cmd, accelerator=key)
         mb.add_cascade(label='Calistir', menu=r)
+        v = tk.Menu(mb, tearoff=0)
+        v.add_command(label='3D Kart (LaunchPad G2ET)', command=self.show_board, accelerator='F4')
+        mb.add_cascade(label='Gorunum', menu=v)
         h = tk.Menu(mb, tearoff=0)
         h.add_command(label='Komut referansi', command=self.show_help, accelerator='F1')
         mb.add_cascade(label='Yardim', menu=h)
@@ -222,6 +229,7 @@ class App(tk.Tk):
         vp.add(self.bottom, weight=2)
         self._console()
         self._io()
+        self._board()
         self._messages()
 
     def _edit_tab(self):
@@ -332,7 +340,7 @@ class App(tk.Tk):
                 oval = cv.create_oval(3, 3, 23, 23, fill='#555', outline='#222')
                 cv.pack()
                 s2 = (name, b) == ('P1', 3)
-                ttk.Label(cell, text=f'{name}.{b}' + (' (S2)' if s2 else '')).pack()
+                ttk.Label(cell, text=f'{name}.{b}' + (' (S1)' if s2 else '')).pack()
                 if s2:                                       # anlik buton: basilinca 0
                     btn = ttk.Button(cell, text='bas', width=5)
                     btn.bind('<ButtonPress-1>', lambda e, p=port, n=b: p.set_input(n, 0))
@@ -345,6 +353,81 @@ class App(tk.Tk):
                 mode = ttk.Label(cell, text='in', foreground='#777')
                 mode.pack()
                 self.pin_w.append((port, name, b, cv, oval, mode))
+
+    # ---------------- 3D kart (alt panel sekmesi) ----------------
+    def _board(self):
+        fr = self.board_tab = ttk.Frame(self.bottom)
+        self.bottom.add(fr, text='3D Kart (G2ET)')
+        self.board = tk.Canvas(fr, background='#141c27', highlightthickness=0)
+        self.board.pack(fill='both', expand=True)
+        self.board_drag = None
+        self.board_pending = None
+        self.board3d = self.board._board3d = Board3D(self.board, self.board_yaw, self.board_tilt)
+        self.board.bind('<Configure>', lambda e: self._board_schedule())
+        self.board.bind('<ButtonPress-1>', self._board_down)
+        self.board.bind('<B1-Motion>', self._board_move)
+        self.board.bind('<ButtonRelease-1>', lambda e: (setattr(self, 'board_drag', None), self._board_release()))
+        self.board.bind('<Leave>', lambda e: self._board_release())
+        self.bottom.bind('<<NotebookTabChanged>>', lambda e: self._board_tab_shown())
+        self.draw_board()
+
+    def show_board(self):
+        self.bottom.select(self.board_tab)
+
+    def _board_tab_shown(self):
+        if self._board_visible():
+            self.draw_board()
+            vp = self.bottom.master                         # kart okunacak kadar yuksek olsun
+            if vp.winfo_height() > 560 and vp.winfo_height() - vp.sashpos(0) < 380:
+                vp.sashpos(0, vp.winfo_height() - 380)
+
+    def _board_visible(self):
+        return self.bottom.select() == str(self.board_tab)
+
+    def _board_press(self, name):
+        self.board_pressed = {name}
+        if name == 's1':                                    # S1 = P1.3 kullanici butonu
+            self.cpu.p1.set_input(3, 0)
+        else:                                               # S2 = reset
+            self.do_reset()
+        self.draw_board()
+
+    def _board_release(self):
+        if self.board_pressed:
+            if 's1' in self.board_pressed:
+                self.cpu.p1.set_input(3, 1)
+            self.board_pressed = set()
+            self.draw_board()
+
+    def _board_down(self, event):
+        hit = [t for t in self.board.gettags('current') if t in ('s1', 's2')]
+        if hit:
+            self._board_press(hit[0])
+        else:
+            self.board_drag = (event.x, event.y)
+
+    def _board_move(self, event):
+        if self.board_drag is not None:
+            x, y = self.board_drag
+            self.board_yaw += (event.x - x) * 0.01
+            self.board_tilt = max(0.1, min(1.25, self.board_tilt + (event.y - y) * 0.01))
+            self.board_drag = (event.x, event.y)
+            self._board_schedule()
+
+    def _board_schedule(self):
+        """Fare/boyut olaylarini birlestir: olay kuyrugu bosalinca tek kare ciz (surukleme gecikmesi birikmez)."""
+        if self.board_pending is None:
+            self.board_pending = self.after_idle(self._board_flush)
+
+    def _board_flush(self):
+        self.board_pending = None
+        self.draw_board()
+
+    def draw_board(self):
+        """Gorunum degistiyse koordinatlari, pin/LED/buton durumu degistiyse yalnizca renkleri gunceller."""
+        b = self.board3d
+        b.yaw, b.tilt = self.board_yaw, self.board_tilt
+        b.render(self.cpu.p1, self.cpu.p2, self.board_pressed)
 
     def _messages(self):
         fr = ttk.Frame(self.bottom)
@@ -628,6 +711,8 @@ class App(tk.Tk):
             lvl, out = port.pins() >> b & 1, port.rg[2] >> b & 1
             cv.itemconfig(oval, fill=LED.get((name, b), '#fdd835') if lvl else '#555', width=3 if out else 1)
             mode.config(text='out' if out else 'in')
+        if self._board_visible():
+            self.draw_board()                                # degisiklik yoksa maliyeti ~mikrosaniye
         if cpu.uart.out:
             self.con.config(state='normal')
             self.con.insert('end', bytes(cpu.uart.out).decode('latin-1').replace('\r', ''))

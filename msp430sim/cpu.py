@@ -1,5 +1,7 @@
 """MSP430G2553 cekirdegi + cevre birimleri (GPIO, Timer_A, WDT, UART). GUI bagimliligi yok."""
 
+from .g2553_symbols import TI_SYMBOLS
+
 GIE, CPUOFF = 0x08, 0x10
 ACLK_DIV = 83      # kalibrasyon: MCLK 1 MHz / VLO ~12 kHz
 UART_BITS = 10     # kalibrasyon: karakter basina bit
@@ -11,7 +13,8 @@ VECTORS = dict(PORT1=0xFFE4, PORT2=0xFFE6, ADC10=0xFFEA, USCIAB0TX=0xFFEC, USCIA
 
 
 def _symbols():
-    s = {f'BIT{i:X}': 1 << i for i in range(16)}
+    s = dict(TI_SYMBOLS)                       # CCS msp430g2553.h ile birebir; asagidakiler ayni degerler + sim eklemeleri
+    s.update({f'BIT{i:X}': 1 << i for i in range(16)})
     s.update({f'{k}_VECTOR': v for k, v in VECTORS.items()})
     s.update(IE1=0, IE2=1, IFG1=2, IFG2=3, WDTIE=1, WDTIFG=1, NMIIE=0x10, OFIE=2,
              UCA0RXIE=1, UCA0TXIE=2, UCA0RXIFG=1, UCA0TXIFG=2,
@@ -155,7 +158,8 @@ class Periph:
 
 class Plain(Periph):
     """Sadece saklanan register'lar (BCS, SEL2, UART yardimcilari)."""
-    DEFAULTS = {0x41: 0, 0x42: 0, 0x53: 4, 0x56: 0, 0x57: 0x87, 0x58: 0, 0x5D: 0, 0x5E: 0, 0x5F: 0,
+    # PUC degerleri gercek G2553'ten okundu (tools/hwcheck): BCSCTL3=0x05 (XCAP_1|LFXT1OF), DCOCTL=0x60
+    DEFAULTS = {0x41: 0, 0x42: 0, 0x53: 5, 0x56: 0x60, 0x57: 0x87, 0x58: 0, 0x5D: 0, 0x5E: 0, 0x5F: 0,
                 0x60: 0, 0x64: 0, 0x65: 0}
 
     def __init__(self, mem):
@@ -169,8 +173,9 @@ class Plain(Periph):
 
 
 class Port(Periph):
-    def __init__(self, mem, base, vec, ext=0):
+    def __init__(self, mem, base, vec, ext=0, sel=0, xtal=0):
         self.vec, self.ext0, self.ext = vec, ext, ext
+        self.sel0, self.xtal = sel, xtal   # PxSEL reset degeri; PxSEL=1 iken GPIO olmayan kristal pinleri
         self.drv = ext             # disaridan surulen pinler; digerleri yuzer (PxREN ile pull-up/down)
         self.rg = [0] * 8          # in(kullanilmaz) out dir ifg ies ie sel ren
         mem.reg8(base, lambda: self.pins(), lambda v: None)
@@ -181,9 +186,13 @@ class Port(Periph):
     def pins(self):
         pull = self.rg[7] & self.rg[1] & ~self.drv        # PxREN=1: PxOUT yonunde pull-up/down
         inp = (self.ext & self.drv) | pull
-        return ((self.rg[1] & self.rg[2]) | (inp & ~self.rg[2])) & 0xFF
+        gpio = ~(self.rg[6] & self.xtal)                  # P2.6/P2.7 reset'te XIN/XOUT: PxOUT pini surmez
+        return ((self.rg[1] & self.rg[2]) | (inp & ~self.rg[2])) & gpio & 0xFF
 
     def _w(self, i, v):
+        if i == 4:                                        # SLAU144 Tablo 8-1: PxIES degisimi PxIFG kurabilir
+            pins, ch = self.pins(), self.rg[4] ^ v
+            self.rg[3] |= ch & ((v & ~pins) | (~v & pins)) & 0xFF
         self.rg[i] = v
         if i in (1, 2, 7):
             self._upd()
@@ -203,6 +212,7 @@ class Port(Periph):
 
     def reset(self):
         self.rg = [0] * 8
+        self.rg[6] = self.sel0
         self.old = self.pins()
 
     def pending(self):
@@ -416,7 +426,8 @@ class UART(Periph):
 # Format I cycle tablosu: kaynak kategorisi -> (dst reg, dst PC, dst bellek)
 _C1 = {0: (1, 2, 4), 1: (2, 2, 5), 2: (2, 3, 5), 3: (2, 3, 5), 4: (3, 3, 6)}
 # Format II: (R, @, @+, #, X)
-_C2 = {'sh': (1, 3, 3, 3, 4), 'push': (3, 4, 4, 4, 5), 'call': (4, 4, 5, 5, 5)}
+# PUSH @Rn+ ve PUSH #N kartta 5 cycle olculdu (SLAU144 tablosu 4 der)
+_C2 = {'sh': (1, 3, 3, 3, 4), 'push': (3, 4, 5, 5, 5), 'call': (4, 4, 5, 5, 5)}
 
 
 class MSP430:
@@ -425,7 +436,7 @@ class MSP430:
         self.mem = Mem(self.log)
         m = self.mem
         self.p1 = Port(m, 0x20, 0xFFE4, ext=0x08)   # P1.3: LaunchPad S2, harici pull-up
-        self.p2 = Port(m, 0x28, 0xFFE6)
+        self.p2 = Port(m, 0x28, 0xFFE6, sel=0xC0, xtal=0xC0)   # kartta olculdu: P2SEL=0xC0 (PUC)
         self.ta = TimerA(m)
         self.wdt = WDT(m, self)
         self.uart = UART(m)
@@ -436,6 +447,7 @@ class MSP430:
         self.cycles = self.icount = 0
         self.stop = None
         self.puc_req = None
+        self.irq_hold = False
         self.reset()
 
     # --- yukleme / reset ---
@@ -459,6 +471,7 @@ class MSP430:
 
     def _puc(self):
         self.puc_req = self.stop = None
+        self.irq_hold = False
         self.r = [0] * 16
         for p in self.periphs:
             p.reset()
@@ -556,8 +569,9 @@ class MSP430:
             for i in range(0, 8 if bw else 16, 4):
                 dg = (s >> i & 15) + (d >> i & 15) + carry
                 carry = 1 if dg > 9 else 0
-                res |= (dg - 10 if carry else dg) << i
-            self._flags(carry, res == 0, res & msb)
+                res |= ((dg - 10) & 15 if carry else dg) << i   # gecersiz BCD hanesi de 4 bitte kalir (kart)
+            # V: BCD sonucuna gore isaretli tasma (kartta 24/24 durumla dogrulandi; belgede "tanimsiz")
+            self._flags(carry, res == 0, res & msb, bool(~(s ^ d) & (s ^ res) & msb))
             return res
         res = s ^ d if op == 0xE else s & d             # XOR / BIT / AND
         z = res == 0
@@ -598,11 +612,14 @@ class MSP430:
             r[0] = self._pop() & 0xFFFE
             return 5
         cat = self._cat(reg, as_)
+        if opc == 4:                                    # PUSH: kartta once SP azalir, sonra kaynak hesaplanir
+            r[1] = (r[1] - 2) & 0xFFFF                  # (PUSH SP -> SP-2, PUSH 2(SP) -> yeni SP+2)
+            a = r[1]
+            k, v = self._loc(reg, as_, bw)
+            (self.mem.wb if bw else self.mem.ww)(a, self._get(k, v, bw))   # PUSH.B ust byte'a dokunmaz
+            return _C2['push'][cat]
         k, v = self._loc(reg, as_, bw)
         x = self._get(k, v, bw)
-        if opc == 4:                                    # PUSH
-            self._push(x)
-            return _C2['push'][cat]
         if opc == 5:                                    # CALL
             self._push(r[0])
             r[0] = x & 0xFFFE
@@ -647,6 +664,23 @@ class MSP430:
         self.tick(6)
         return True
 
+    def _cyc(self, w):
+        """Komutun cycle sayisi (yalnizca cozumleme; calistirmadan once bilinir). Gecersizse None."""
+        top = w >> 12
+        if top >= 4:
+            dst = w & 15
+            return _C1[self._cat(w >> 8 & 15, w >> 4 & 3)][2 if w & 0x80 else (1 if dst == 0 else 0)]
+        if top == 1:
+            opc = w >> 7 & 7
+            if opc == 7:
+                return None
+            if opc == 6:
+                return 5
+            return _C2['push' if opc == 4 else 'call' if opc == 5 else 'sh'][self._cat(w & 15, w >> 4 & 3)]
+        return 2 if top in (2, 3) else None
+
+    WAKE = 2        # LPM'den kesmeyle uyanma ek gecikmesi (kartta Timer_A ile olculdu)
+
     def step(self, limit=None):
         """Tek komut (veya kesme girisi / uyku ilerletmesi). self.stop dolarsa durma nedeni."""
         if self.puc_req:
@@ -654,12 +688,19 @@ class MSP430:
             self._puc()
             return
         r = self.r
-        if r[2] & GIE and self._irq():
-            self.icount += 1
-            return
+        hold, self.irq_hold = self.irq_hold, False
+        if r[2] & GIE and not hold:
+            asleep = r[2] & CPUOFF
+            if self._irq():
+                if asleep and self.WAKE:
+                    self.tick(self.WAKE)
+                self.icount += 1
+                return
         if r[2] & CPUOFF:
             if not r[2] & GIE:
                 self.stop = 'dead'
+                return
+            if hold:                                    # GIE yeni acildi: bekleyen kesme bir sonraki adimda
                 return
             ev = [e for e in (p.next_event() for p in self.periphs) if e is not None]
             if not ev:
@@ -678,17 +719,26 @@ class MSP430:
         if w == 0xFFFF and pc >= 0xC000:                # silinmis flash: program sonuna tasti
             self.stop = 'end'
             return
-        r[0] = (pc + 2) & 0xFFFF
-        top = w >> 12
-        cyc = self._fmt1(w, top) if top >= 4 else self._fmt2(w) if top == 1 else \
-            self._jump(w) if top in (2, 3) else None
+        cyc = self._cyc(w)
         if cyc is None:
-            r[0] = pc
             self.stop = 'illegal'
             self.log.append(f'Gecersiz komut 0x{w:04X} @ 0x{pc:04X}')
             return
-        self.icount += 1
+        # Kartta cevre birimi erisimi komutun sonunda olur: once zaman ilerler, sonra okuma/yazma
+        # (mov &TAR,Rn komut basindaki degil 3 cycle sonraki TAR'i okur; kartla birebir olculdu).
         self.tick(cyc)
+        gie = r[2] & GIE
+        r[0] = (pc + 2) & 0xFFFF
+        top = w >> 12
+        if top >= 4:
+            self._fmt1(w, top)
+        elif top == 1:
+            self._fmt2(w)
+        else:
+            self._jump(w)
+        if r[2] & GIE and not gie:                      # EINT sonrasi komut, bekleyen kesmeden once calisir
+            self.irq_hold = True
+        self.icount += 1
 
     def run(self, max_cycles, breaks=()):
         """Neden doner: budget | break | halt | sleep | dead | illegal | end"""
